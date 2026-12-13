@@ -100,6 +100,42 @@ function AuthenticatedWorkspace({ signOut }: { signOut?: () => void }) {
   );
 }
 
+function LoginDemoHeader() {
+  return (
+    <div className="login-demo-banner">
+      <div className="login-demo-title">GatePass — Hackathon Demo Credentials</div>
+      <div className="login-demo-grid">
+        <div className="login-demo-row">
+          <span className="pill pill-blue">TEACHER</span>
+          <div>
+            <div>
+              <strong>Email:</strong> <code>suvrajitdey.110013@gmail.com</code>
+            </div>
+            <div>
+              <strong>Password:</strong> <code>Suvro1234*</code>
+            </div>
+          </div>
+        </div>
+        <div className="login-demo-row">
+          <span className="pill pill-green">STUDENT</span>
+          <div>
+            <div>
+              <strong>Email:</strong> <code>suvrajitdey650@gmail.com</code>
+            </div>
+            <div>
+              <strong>Password:</strong> <code>Suvro1234*</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const authenticatorComponents = {
+  Header: LoginDemoHeader,
+};
+
 export default function App() {
   if (!isAmplifyConfigured) {
     return (
@@ -122,6 +158,7 @@ export default function App() {
     <Authenticator
       loginMechanisms={['email']}
       signUpAttributes={['name']}
+      components={authenticatorComponents}
     >
       {({ signOut }) => <AuthenticatedWorkspace signOut={signOut} />}
     </Authenticator>

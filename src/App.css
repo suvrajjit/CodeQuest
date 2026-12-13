@@ -500,3 +500,35 @@
   overflow-x: auto;
   font-size: 0.85rem;
 }
+
+.login-demo-banner {
+  margin: 1rem auto 0.75rem;
+  padding: 0.85rem 1rem;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 12px;
+  font-size: 0.85rem;
+  color: #0f172a;
+}
+
+.login-demo-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+  margin-bottom: 0.55rem;
+}
+
+.login-demo-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.login-demo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
