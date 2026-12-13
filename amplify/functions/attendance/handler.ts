@@ -32,6 +32,7 @@ export interface AttendanceStore {
   recordAttendanceAtomic(
     record: AttendanceRecord
   ): Promise<'OK' | 'DUPLICATE' | 'HEADCOUNT_REACHED'>;
+  revokeAttendanceAtomic(sessionId: string, studentId: string): Promise<boolean>;
   listAttendanceForSession(sessionId: string): Promise<AttendanceRecord[]>;
   listAttendanceForStudent(studentId: string): Promise<AttendanceRecord[]>;
   claimCheckInLiveness(params: {
@@ -250,6 +251,12 @@ export function createAttendanceHandler(deps: AttendanceHandlerDeps): APIGateway
         if (!user?.consentGivenAt || !user?.faceId) {
           rules.push(
             {
+              rule: 'NO_REENROL_COOLDOWN',
+              passed: false,
+              skipped: true,
+              reason: 'Skipped because face enrolment is incomplete.',
+            },
+            {
               rule: 'LIVENESS_PASSED',
               passed: false,
               skipped: true,
@@ -268,6 +275,46 @@ export function createAttendanceHandler(deps: AttendanceHandlerDeps): APIGateway
             rules,
           });
         }
+
+        // Cooldown rule: block QR check-in for 20 minutes after re-enrolment
+        const cooldownMs = user.qrCooldownUntil ? Date.parse(user.qrCooldownUntil) : 0;
+        if (cooldownMs && nowMs < cooldownMs) {
+          const remainingSec = Math.ceil((cooldownMs - nowMs) / 1000);
+          const mins = Math.floor(remainingSec / 60);
+          const secs = remainingSec % 60;
+          const reason = `QR scan is blocked for 20 minutes after re-enrolling your face (${mins}m ${secs}s remaining).`;
+          rules.push(
+            {
+              rule: 'NO_REENROL_COOLDOWN',
+              passed: false,
+              reason,
+            },
+            {
+              rule: 'LIVENESS_PASSED',
+              passed: false,
+              skipped: true,
+              reason: 'Skipped during 20-minute post-re-enrolment cooldown.',
+            },
+            {
+              rule: 'FACE_MATCHED',
+              passed: false,
+              skipped: true,
+              reason: 'Skipped during 20-minute post-re-enrolment cooldown.',
+            }
+          );
+          return jsonResponse(403, {
+            checkedIn: false,
+            code: 'REENROL_COOLDOWN_ACTIVE',
+            message: reason,
+            rules,
+          });
+        }
+
+        rules.push({
+          rule: 'NO_REENROL_COOLDOWN',
+          passed: true,
+          reason: 'No post-re-enrolment cooldown active.',
+        });
 
         // Rule 4: Single-use challenge session owned by this user & session, verified server-side
         const livenessSessionId = parsed.data.livenessSessionId ?? '';
@@ -541,6 +588,29 @@ export function createAttendanceHandler(deps: AttendanceHandlerDeps): APIGateway
         return jsonResponse(201, { record });
       }
 
+      // POST /sessions/{sessionId}/revoke -> teacher revokes a student's attendance & frees headcount slot
+      if (method === 'POST' && rawPath.endsWith('/revoke')) {
+        const parsed = parseJsonBody<{ studentId?: string }>(event.body);
+        if (!parsed.ok || !parsed.data.studentId) {
+          throw new HttpError(400, 'VALIDATION_ERROR', 'studentId is required.');
+        }
+
+        const revoked = await deps.store.revokeAttendanceAtomic(sessionId, parsed.data.studentId);
+        if (!revoked) {
+          throw new HttpError(
+            404,
+            'ATTENDANCE_NOT_FOUND',
+            'No attendance record found for this student in this session.'
+          );
+        }
+
+        return jsonResponse(200, {
+          revoked: true,
+          sessionId,
+          studentId: parsed.data.studentId,
+        });
+      }
+
       // GET /sessions/{sessionId}/export -> CSV download
       if (method === 'GET' && rawPath.endsWith('/export')) {
         const records = await deps.store.listAttendanceForSession(sessionId);
@@ -647,6 +717,41 @@ export const handler = createAttendanceHandler({
           if (reasons[1]?.Code === 'ConditionalCheckFailed') {
             return 'HEADCOUNT_REACHED';
           }
+        }
+        throw error;
+      }
+    },
+    async revokeAttendanceAtomic(sessionId, studentId) {
+      try {
+        await ddb.send(
+          new TransactWriteCommand({
+            TransactItems: [
+              {
+                Delete: {
+                  TableName: ATTENDANCE_TABLE,
+                  Key: { sessionId, studentId },
+                  ConditionExpression: 'attribute_exists(studentId)',
+                },
+              },
+              {
+                Update: {
+                  TableName: SESSIONS_TABLE,
+                  Key: { sessionId },
+                  UpdateExpression: 'ADD attendanceCount :negOne',
+                  ConditionExpression: 'attendanceCount >= :one',
+                  ExpressionAttributeValues: {
+                    ':negOne': -1,
+                    ':one': 1,
+                  },
+                },
+              },
+            ],
+          })
+        );
+        return true;
+      } catch (error) {
+        if ((error as { name?: string }).name === 'TransactionCanceledException') {
+          return false;
         }
         throw error;
       }

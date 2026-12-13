@@ -1,6 +1,7 @@
 import {
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   History,
   MapPin,
   ShieldCheck,
@@ -31,8 +32,9 @@ const RULE_LABELS: Record<CheckInRuleName, string> = {
   LOCATION_WITHIN_RADIUS: '3. Location within radius & GPS accuracy OK',
   UNIQUE_CHECKIN: '4. One check-in per student per session',
   HEADCOUNT_AVAILABLE: '5. Class headcount limit not exceeded',
-  LIVENESS_PASSED: '6. Server-verified Face Liveness threshold',
-  FACE_MATCHED: '7. Face matches enrolled student profile',
+  NO_REENROL_COOLDOWN: '6. No 20-minute post-re-enrolment QR cooldown',
+  LIVENESS_PASSED: '7. Server-verified Face Liveness threshold',
+  FACE_MATCHED: '8. Face matches enrolled student profile',
 };
 
 interface GeoState {
@@ -61,6 +63,7 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
 
   const [checkInResult, setCheckInResult] = useState<CheckInResponse | null>(null);
   const [history, setHistory] = useState<AttendanceRecord[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const loadStudentData = useCallback(async () => {
     try {
@@ -94,6 +97,37 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
     };
   }, []);
 
+  // Poll approval status while waiting for first-time teacher approval.
+  useEffect(() => {
+    if (me.hasCompletedInitialEnrollment || me.enrollmentApprovalStatus !== 'PENDING') {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefreshMe();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [me.hasCompletedInitialEnrollment, me.enrollmentApprovalStatus, onRefreshMe]);
+
+  // Tick once per second while post-re-enrolment 20-minute QR cooldown is active.
+  useEffect(() => {
+    if (!me.qrCooldownUntil) return;
+    const targetMs = Date.parse(me.qrCooldownUntil);
+    if (Number.isNaN(targetMs) || Date.now() >= targetMs) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [me.qrCooldownUntil]);
+
+  const cooldownMsRemaining = me.qrCooldownUntil
+    ? Math.max(0, Date.parse(me.qrCooldownUntil) - nowMs)
+    : 0;
+  const cooldownActive = cooldownMsRemaining > 0;
+  const cooldownMinutes = Math.floor(cooldownMsRemaining / 60000);
+  const cooldownSeconds = Math.floor((cooldownMsRemaining % 60000) / 1000);
+  const needsTeacherApproval =
+    !me.hasCompletedInitialEnrollment && me.enrollmentApprovalStatus !== 'APPROVED';
+
   const selectedSession = activeSessions.find((s) => s.sessionId === selectedSessionId) ?? null;
 
   async function handleGiveConsent() {
@@ -103,9 +137,24 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
     try {
       await apiClient.submitConsent();
       await onRefreshMe();
-      setSuccessMsg('Consent recorded. You can now enrol your face once.');
+      setSuccessMsg('Consent recorded. Request teacher approval for your first-time enrolment.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save consent.');
+    } finally {
+      setBusyMessage(null);
+    }
+  }
+
+  async function handleRequestApproval() {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusyMessage('Sending first-time enrolment approval request to teachers...');
+    try {
+      await apiClient.requestEnrollmentApproval();
+      await onRefreshMe();
+      setSuccessMsg('Approval request sent. Waiting for a teacher to approve.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to request approval.');
     } finally {
       setBusyMessage(null);
     }
@@ -205,9 +254,12 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
       setBusyMessage('Verifying challenge & indexing face on server...');
       try {
         const res = await apiClient.enrolFace(livenessSessionId, imageBase64);
+        setNowMs(Date.now());
         await onRefreshMe();
         setSuccessMsg(
-          `Face enrolled successfully! Server DetectFaces confidence: ${res.livenessConfidence}%.`
+          res.isReEnrollment
+            ? `Face re-enrolled (confidence ${res.livenessConfidence}%). QR check-in is locked for 20 minutes to prevent proxy enrolment.`
+            : `First-time face enrolment complete! Server confidence: ${res.livenessConfidence}%.`
         );
       } catch (err) {
         if (err instanceof ApiError) {
@@ -311,27 +363,81 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
               Accept Privacy Consent
             </button>
           </div>
-        ) : (
-          <div className="row-wrap">
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={Boolean(busyMessage) || Boolean(activeLiveness)}
-              onClick={handleStartEnrol}
-            >
-              <UserCheck size={18} />
-              {me.faceEnrolled ? 'Re-enrol Face' : 'Enrol Face Now'}
-            </button>
-            {me.faceEnrolled && (
+        ) : needsTeacherApproval ? (
+          <div className="stack-sm">
+            {me.enrollmentApprovalStatus === 'PENDING' ? (
+              <div className="banner banner-info">
+                <Clock size={18} />
+                <span>
+                  <strong>Pending Teacher Approval:</strong> A teacher must approve your first-time
+                  face enrolment before you can scan your face.
+                </span>
+              </div>
+            ) : me.enrollmentApprovalStatus === 'REJECTED' ? (
+              <div className="banner banner-error">
+                Your previous enrolment request was rejected by a teacher. You can re-request
+                approval below.
+              </div>
+            ) : (
+              <p className="inline-warn">
+                First-time face enrolment requires teacher approval before proceeding.
+              </p>
+            )}
+            <div className="row-wrap">
+              {me.enrollmentApprovalStatus !== 'PENDING' && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={Boolean(busyMessage)}
+                  onClick={handleRequestApproval}
+                >
+                  Request Teacher Approval
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn-danger"
+                className="btn btn-secondary btn-sm"
                 disabled={Boolean(busyMessage)}
-                onClick={handleDeleteFace}
+                onClick={() => void onRefreshMe()}
               >
-                <Trash2 size={18} />
-                Delete Face Data
+                Check Approval Status
               </button>
+            </div>
+          </div>
+        ) : (
+          <div className="stack-sm">
+            {!me.hasCompletedInitialEnrollment && (
+              <div className="banner banner-success">
+                Teacher approved your first-time enrolment. You can enrol your face below.
+              </div>
+            )}
+            <div className="row-wrap">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={Boolean(busyMessage) || Boolean(activeLiveness)}
+                onClick={handleStartEnrol}
+              >
+                <UserCheck size={18} />
+                {me.hasCompletedInitialEnrollment ? 'Re-enrol Face' : 'Enrol Face Now'}
+              </button>
+              {me.faceEnrolled && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={Boolean(busyMessage)}
+                  onClick={handleDeleteFace}
+                >
+                  <Trash2 size={18} />
+                  Delete Face Data
+                </button>
+              )}
+            </div>
+            {me.hasCompletedInitialEnrollment && (
+              <p className="muted small">
+                Note: Re-enrolling your face blocks QR code check-ins for 20 minutes as a barrier
+                against proxy enrolment.
+              </p>
             )}
           </div>
         )}
@@ -355,11 +461,22 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
           </p>
         )}
 
+        {cooldownActive && (
+          <div className="banner banner-demo" style={{ marginBottom: '0.75rem' }}>
+            <Clock size={18} />
+            <span>
+              <strong>20-Minute Re-Enrolment Cooldown Active:</strong> QR scanning and check-in are
+              locked for <strong>{cooldownMinutes}m {cooldownSeconds}s</strong> to prevent proxy
+              enrolment.
+            </span>
+          </div>
+        )}
+
         <div className="stack-md">
           <div>
             <h3 className="step-heading">Step 1: Scan Session QR</h3>
             <QrScannerPanel
-              disabled={Boolean(activeLiveness)}
+              disabled={Boolean(activeLiveness) || cooldownActive}
               onScanned={(sid, tok) => {
                 setSelectedSessionId(sid);
                 setQrToken(tok);
@@ -430,7 +547,13 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
             <button
               type="button"
               className="btn btn-primary btn-lg"
-              disabled={!me.faceEnrolled || !selectedSessionId || !qrToken || Boolean(busyMessage)}
+              disabled={
+                cooldownActive ||
+                !me.faceEnrolled ||
+                !selectedSessionId ||
+                !qrToken ||
+                Boolean(busyMessage)
+              }
               onClick={handleStartCheckInLiveness}
             >
               Verify Face Liveness & Check In

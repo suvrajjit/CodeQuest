@@ -90,7 +90,12 @@ export function QrScannerPanel({ onScanned, disabled }: QrScannerPanelProps) {
     <div className="qr-scanner-panel">
       <div className="scanner-actions">
         {!scanning ? (
-          <button type="button" className="btn btn-primary" onClick={startCamera}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={disabled}
+            onClick={startCamera}
+          >
             <Camera size={18} />
             Scan Session QR
           </button>
@@ -115,11 +120,17 @@ export function QrScannerPanel({ onScanned, disabled }: QrScannerPanelProps) {
             id={`${regionId}-manual`}
             type="text"
             className="input"
+            disabled={disabled}
             placeholder='{"sessionId":"...","token":"..."}'
             value={manualInput}
             onChange={(e) => setManualInput(e.target.value)}
           />
-          <button type="button" className="btn btn-secondary" onClick={handleApplyManual}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={disabled}
+            onClick={handleApplyManual}
+          >
             Apply
           </button>
         </div>

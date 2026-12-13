@@ -1,5 +1,7 @@
 export type UserRole = 'teacher' | 'student';
 
+export type EnrollmentApprovalStatus = 'NOT_REQUESTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
 export interface MeResponse {
   userId: string;
   email: string;
@@ -8,8 +10,22 @@ export interface MeResponse {
   role: UserRole;
   consentGivenAt: string | null;
   consentVersion: string | null;
+  enrollmentApprovalStatus: EnrollmentApprovalStatus;
+  enrollmentRequestedAt: string | null;
+  enrollmentApprovedAt: string | null;
+  hasCompletedInitialEnrollment: boolean;
+  qrCooldownUntil: string | null;
   faceEnrolled: boolean;
   enrolledAt: string | null;
+}
+
+export interface PendingEnrollmentStudent {
+  userId: string;
+  email: string;
+  name: string;
+  consentGivenAt: string | null;
+  enrollmentRequestedAt: string;
+  enrollmentApprovalStatus: EnrollmentApprovalStatus;
 }
 
 export interface PublicSessionView {
@@ -64,6 +80,7 @@ export type CheckInRuleName =
   | 'QR_VALID'
   | 'LOCATION_WITHIN_RADIUS'
   | 'HEADCOUNT_AVAILABLE'
+  | 'NO_REENROL_COOLDOWN'
   | 'LIVENESS_PASSED'
   | 'FACE_MATCHED'
   | 'UNIQUE_CHECKIN';

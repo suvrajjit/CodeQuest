@@ -3,8 +3,10 @@ import { getApiUrl } from '../amplifyConfig';
 import type {
   AttendanceRecord,
   CheckInResponse,
+  EnrollmentApprovalStatus,
   IssuedQrToken,
   MeResponse,
+  PendingEnrollmentStudent,
   PublicSessionView,
 } from '../types';
 
@@ -119,10 +121,38 @@ export const apiClient = {
     return requestJson(`/sessions/${encodeURIComponent(sessionId)}/qr`);
   },
 
-  submitConsent(): Promise<{ consentGivenAt: string; consentVersion: string; faceEnrolled: boolean }> {
+  submitConsent(): Promise<{
+    consentGivenAt: string;
+    consentVersion: string;
+    enrollmentApprovalStatus: EnrollmentApprovalStatus;
+    faceEnrolled: boolean;
+  }> {
     return requestJson('/students/me/consent', {
       method: 'POST',
       body: JSON.stringify({ accepted: true }),
+    });
+  },
+
+  requestEnrollmentApproval(): Promise<{
+    enrollmentApprovalStatus: EnrollmentApprovalStatus;
+    enrollmentRequestedAt: string | null;
+  }> {
+    return requestJson('/students/me/request-approval', {
+      method: 'POST',
+    });
+  },
+
+  listPendingEnrollments(): Promise<{ students: PendingEnrollmentStudent[] }> {
+    return requestJson('/students/pending-enrolments');
+  },
+
+  decideEnrollmentApproval(
+    studentId: string,
+    decision: 'APPROVED' | 'REJECTED'
+  ): Promise<{ userId: string; enrollmentApprovalStatus: EnrollmentApprovalStatus }> {
+    return requestJson(`/students/${encodeURIComponent(studentId)}/approval`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
     });
   },
 
@@ -148,6 +178,8 @@ export const apiClient = {
   ): Promise<{
     faceEnrolled: boolean;
     enrolledAt: string;
+    isReEnrollment: boolean;
+    qrCooldownUntil: string | null;
     livenessConfidence: number;
   }> {
     return requestJson('/students/me/enrol', {
@@ -201,6 +233,16 @@ export const apiClient = {
     return requestJson(`/sessions/${encodeURIComponent(sessionId)}/manual`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  revokeAttendance(
+    sessionId: string,
+    studentId: string
+  ): Promise<{ revoked: boolean; sessionId: string; studentId: string }> {
+    return requestJson(`/sessions/${encodeURIComponent(sessionId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify({ studentId }),
     });
   },
 

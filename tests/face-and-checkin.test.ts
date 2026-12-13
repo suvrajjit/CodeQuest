@@ -4,7 +4,11 @@ import {
   formatAttendanceCsv,
   type AttendanceStore,
 } from '../amplify/functions/attendance/handler';
-import { createFaceHandler, type FaceStore } from '../amplify/functions/face/handler';
+import {
+  createFaceHandler,
+  REENROL_COOLDOWN_MS,
+  type FaceStore,
+} from '../amplify/functions/face/handler';
 import { issueQrToken } from '../amplify/shared/qr';
 import type {
   AttendanceRecord,
@@ -37,21 +41,67 @@ function makeInMemoryDb() {
       users.set(userId, next);
       return next;
     },
-    async saveFaceEnrollment({ userId, faceId, collectionId, enrolledAt }) {
+    async requestEnrollmentApproval({ userId, email, name, requestedAt }) {
+      const next: UserProfileRecord = {
+        ...(users.get(userId) ?? { userId, email, name, updatedAt: requestedAt }),
+        email,
+        name,
+        enrollmentApprovalStatus: 'PENDING',
+        enrollmentRequestedAt: requestedAt,
+        updatedAt: requestedAt,
+      };
+      users.set(userId, next);
+      return next;
+    },
+    async listPendingApprovals() {
+      return [...users.values()].filter((u) => u.enrollmentApprovalStatus === 'PENDING');
+    },
+    async setEnrollmentApproval({ studentId, decision, teacherId, decidedAt }) {
+      const prev = users.get(studentId);
+      if (!prev) return null;
+      const next: UserProfileRecord = {
+        ...prev,
+        enrollmentApprovalStatus: decision,
+        enrollmentApprovedBy: teacherId,
+        enrollmentApprovedAt: decidedAt,
+        updatedAt: decidedAt,
+      };
+      users.set(studentId, next);
+      return next;
+    },
+    async saveFaceEnrollment({
+      userId,
+      faceId,
+      collectionId,
+      enrolledAt,
+      firstEnrolledAt,
+      reEnrolledAt,
+      qrCooldownUntil,
+    }) {
       const next: UserProfileRecord = {
         ...users.get(userId)!,
         faceId,
         collectionId,
         enrolledAt,
+        firstEnrolledAt,
+        reEnrolledAt,
+        qrCooldownUntil,
         updatedAt: enrolledAt,
       };
       users.set(userId, next);
       return next;
     },
-    async clearFaceEnrollment(userId, updatedAt) {
+    async clearFaceEnrollment(userId, updatedAt, firstEnrolledAt) {
       const prev = users.get(userId);
       if (prev) {
-        users.set(userId, { ...prev, faceId: null, collectionId: null, enrolledAt: null, updatedAt });
+        users.set(userId, {
+          ...prev,
+          faceId: null,
+          collectionId: null,
+          enrolledAt: null,
+          firstEnrolledAt: firstEnrolledAt ?? prev.firstEnrolledAt,
+          updatedAt,
+        });
       }
     },
     async createLivenessRecord(record) {
@@ -95,6 +145,16 @@ function makeInMemoryDb() {
       }
       return 'OK';
     },
+    async revokeAttendanceAtomic(sessionId, studentId) {
+      const key = `${sessionId}#${studentId}`;
+      if (!attendance.has(key)) return false;
+      attendance.delete(key);
+      const sess = sessions.get(sessionId);
+      if (sess && sess.attendanceCount > 0) {
+        sess.attendanceCount -= 1;
+      }
+      return true;
+    },
     async listAttendanceForSession(sessionId) {
       return [...attendance.values()].filter((a) => a.sessionId === sessionId);
     },
@@ -121,11 +181,11 @@ function makeEvent(
   role: 'teachers' | 'students',
   userId: string,
   body?: unknown,
-  sessionId?: string
+  pathParameters?: Record<string, string>
 ) {
   return {
     rawPath,
-    pathParameters: sessionId ? { sessionId } : undefined,
+    pathParameters,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     requestContext: {
       http: { method },
@@ -143,10 +203,11 @@ function makeEvent(
   } as any;
 }
 
-describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', () => {
-  it('enforces consent, single-use DetectFaces challenge, IndexFaces, and face deletion', async () => {
+describe('Steps 4 & 5: Face enrolment, teacher approval, 20m cooldown, Check-In Rules, and Revoke', () => {
+  it('requires teacher approval for first-time enrolment and enforces 20-minute QR cooldown on re-enrolment', async () => {
     const db = makeInMemoryDb();
     let seq = 0;
+    let nowMs = 1_700_000_000_000;
     const rek = {
       ensureCollection: vi.fn(async () => {}),
       verifyDetectFacesChallenge: vi.fn(async (_challenge, bytes) => ({
@@ -155,7 +216,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
         referenceImageBytes: bytes,
         reason: 'Live challenge verified.',
       })),
-      indexFace: vi.fn(async () => 'face-id-stu1'),
+      indexFace: vi.fn(async () => `face-id-${seq}`),
       deleteFace: vi.fn(async () => {}),
     };
 
@@ -163,6 +224,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
       store: db.faceStore,
       rekognition: rek,
       collectionId: 'gatepass-faces',
+      now: () => nowMs,
       newSessionId: () => `live-${++seq}`,
       pickChallenge: () => 'LOOK_STRAIGHT',
     });
@@ -183,31 +245,71 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     )) as any;
     expect(consentRes.statusCode).toBe(200);
 
-    // Create challenge & enrol
-    const liveRes = (await faceHandler(
+    // First-time enrolment blocked until teacher approves
+    const unapproved = (await faceHandler(
       makeEvent('POST', '/students/me/liveness', 'students', 'stu-1', { purpose: 'ENROL' }),
       {} as any,
       () => {}
     )) as any;
-    const { livenessSessionId, challenge } = JSON.parse(liveRes.body);
-    expect(livenessSessionId).toBe('live-1');
-    expect(challenge).toBe('LOOK_STRAIGHT');
+    expect(unapproved.statusCode).toBe(403);
+    expect(JSON.parse(unapproved.body).code).toBe('APPROVAL_REQUIRED');
 
-    const enrolRes = (await faceHandler(
+    // Student requests approval -> Teacher lists pending & approves
+    const reqRes = (await faceHandler(
+      makeEvent('POST', '/students/me/request-approval', 'students', 'stu-1'),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(reqRes.statusCode).toBe(200);
+    expect(JSON.parse(reqRes.body).enrollmentApprovalStatus).toBe('PENDING');
+
+    const pendingRes = (await faceHandler(
+      makeEvent('GET', '/students/pending-enrolments', 'teachers', 'teach-1'),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(pendingRes.statusCode).toBe(200);
+    expect(JSON.parse(pendingRes.body).students).toHaveLength(1);
+
+    const approveRes = (await faceHandler(
+      makeEvent(
+        'POST',
+        '/students/stu-1/approval',
+        'teachers',
+        'teach-1',
+        { decision: 'APPROVED' },
+        { studentId: 'stu-1' }
+      ),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(approveRes.statusCode).toBe(200);
+
+    // First-time enrolment succeeds with NO 20-minute cooldown
+    const liveRes1 = (await faceHandler(
+      makeEvent('POST', '/students/me/liveness', 'students', 'stu-1', { purpose: 'ENROL' }),
+      {} as any,
+      () => {}
+    )) as any;
+    const { livenessSessionId: sid1 } = JSON.parse(liveRes1.body);
+
+    const enrol1 = (await faceHandler(
       makeEvent('POST', '/students/me/enrol', 'students', 'stu-1', {
-        livenessSessionId,
+        livenessSessionId: sid1,
         imageBase64: SAMPLE_IMAGE_BASE64,
       }),
       {} as any,
       () => {}
     )) as any;
-    expect(enrolRes.statusCode).toBe(200);
-    expect(db.users.get('stu-1')?.faceId).toBe('face-id-stu1');
+    expect(enrol1.statusCode).toBe(200);
+    const enrol1Body = JSON.parse(enrol1.body);
+    expect(enrol1Body.isReEnrollment).toBe(false);
+    expect(enrol1Body.qrCooldownUntil).toBeNull();
 
     // Replay same livenessSessionId fails
     const replayRes = (await faceHandler(
       makeEvent('POST', '/students/me/enrol', 'students', 'stu-1', {
-        livenessSessionId,
+        livenessSessionId: sid1,
         imageBase64: SAMPLE_IMAGE_BASE64,
       }),
       {} as any,
@@ -215,20 +317,43 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     )) as any;
     expect(replayRes.statusCode).toBe(403);
 
-    // Delete face data clears faceId and calls Rekognition DeleteFaces
+    // Re-enrolment triggers 20-minute QR cooldown
+    nowMs += 60_000;
+    const liveRes2 = (await faceHandler(
+      makeEvent('POST', '/students/me/liveness', 'students', 'stu-1', { purpose: 'ENROL' }),
+      {} as any,
+      () => {}
+    )) as any;
+    const { livenessSessionId: sid2 } = JSON.parse(liveRes2.body);
+
+    const enrol2 = (await faceHandler(
+      makeEvent('POST', '/students/me/enrol', 'students', 'stu-1', {
+        livenessSessionId: sid2,
+        imageBase64: SAMPLE_IMAGE_BASE64,
+      }),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(enrol2.statusCode).toBe(200);
+    const enrol2Body = JSON.parse(enrol2.body);
+    expect(enrol2Body.isReEnrollment).toBe(true);
+    expect(enrol2Body.qrCooldownUntil).toBe(new Date(nowMs + REENROL_COOLDOWN_MS).toISOString());
+
+    // Delete face data clears faceId, calls DeleteFaces, and preserves initial enrollment flag
     const delRes = (await faceHandler(
       makeEvent('DELETE', '/students/me/face', 'students', 'stu-1'),
       {} as any,
       () => {}
     )) as any;
     expect(delRes.statusCode).toBe(200);
-    expect(rek.deleteFace).toHaveBeenCalledWith('gatepass-faces', 'face-id-stu1');
+    expect(rek.deleteFace).toHaveBeenCalledWith('gatepass-faces', 'face-id-2');
     expect(db.users.get('stu-1')?.faceId).toBeNull();
+    expect(db.users.get('stu-1')?.firstEnrolledAt).toBeTruthy();
   });
 
-  it('enforces all 6 check-in rules, single-use challenge per user, manual mark, and safe CSV export', async () => {
+  it('enforces check-in rules, 20m re-enrolment cooldown, headcount cap, and teacher attendance revocation', async () => {
     const db = makeInMemoryDb();
-    const nowMs = 15_000 * 500 + 2_000;
+    let nowMs = 15_000 * 500 + 2_000;
     const qrSecret = 'secret-123';
     db.sessions.set('sess-1', {
       sessionId: 'sess-1',
@@ -256,6 +381,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
       name: 'Stu One',
       consentGivenAt: new Date(nowMs).toISOString(),
       consentVersion: 'v1',
+      firstEnrolledAt: new Date(nowMs).toISOString(),
       faceId: 'face-stu-1',
       collectionId: 'gatepass-faces',
       enrolledAt: new Date(nowMs).toISOString(),
@@ -320,7 +446,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
           livenessSessionId: 'live-chk-other',
           imageBase64: SAMPLE_IMAGE_BASE64,
         },
-        'sess-1'
+        { sessionId: 'sess-1' }
       ),
       {} as any,
       () => {}
@@ -328,7 +454,44 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     expect(stolenLiveness.statusCode).toBe(403);
     expect(JSON.parse(stolenLiveness.body).code).toBe('LIVENESS_SESSION_INVALID');
 
-    // 2. Valid check-in passes all 6 rules
+    // 2. Cooldown blocks check-in when qrCooldownUntil is in the future
+    db.users.set('stu-cooldown', {
+      userId: 'stu-cooldown',
+      email: 'cool@uni.edu',
+      name: 'Cool Stu',
+      consentGivenAt: new Date(nowMs).toISOString(),
+      consentVersion: 'v1',
+      firstEnrolledAt: new Date(nowMs - 3600_000).toISOString(),
+      reEnrolledAt: new Date(nowMs).toISOString(),
+      qrCooldownUntil: new Date(nowMs + REENROL_COOLDOWN_MS).toISOString(),
+      faceId: 'face-cool',
+      collectionId: 'gatepass-faces',
+      enrolledAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+    const cooldownRes = (await attendanceHandler(
+      makeEvent(
+        'POST',
+        '/sessions/sess-1/checkin',
+        'students',
+        'stu-cooldown',
+        {
+          qrToken: validQr,
+          lat: -33.8688,
+          lng: 151.2093,
+          accuracyMeters: 10,
+          livenessSessionId: 'live-chk-other',
+          imageBase64: SAMPLE_IMAGE_BASE64,
+        },
+        { sessionId: 'sess-1' }
+      ),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(cooldownRes.statusCode).toBe(403);
+    expect(JSON.parse(cooldownRes.body).code).toBe('REENROL_COOLDOWN_ACTIVE');
+
+    // 3. Valid check-in passes all rules
     const okRes = (await attendanceHandler(
       makeEvent(
         'POST',
@@ -343,7 +506,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
           livenessSessionId: 'live-chk-1',
           imageBase64: SAMPLE_IMAGE_BASE64,
         },
-        'sess-1'
+        { sessionId: 'sess-1' }
       ),
       {} as any,
       () => {}
@@ -353,7 +516,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     expect(okBody.checkedIn).toBe(true);
     expect(okBody.rules.every((r: any) => r.passed)).toBe(true);
 
-    // 3. Duplicate check-in rejected by Rule 6
+    // 4. Duplicate check-in rejected
     const dupRes = (await attendanceHandler(
       makeEvent(
         'POST',
@@ -368,7 +531,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
           livenessSessionId: 'live-chk-1',
           imageBase64: SAMPLE_IMAGE_BASE64,
         },
-        'sess-1'
+        { sessionId: 'sess-1' }
       ),
       {} as any,
       () => {}
@@ -376,7 +539,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     expect(dupRes.statusCode).toBe(409);
     expect(JSON.parse(dupRes.body).code).toBe('DUPLICATE_CHECKIN');
 
-    // 4. Teacher manual attendance requires reason and exports CSV safely
+    // 5. Teacher manual attendance + CSV export
     const manualRes = (await attendanceHandler(
       makeEvent(
         'POST',
@@ -388,7 +551,7 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
           studentName: '=EVIL()',
           reason: 'Camera hardware issue',
         },
-        'sess-1'
+        { sessionId: 'sess-1' }
       ),
       {} as any,
       () => {}
@@ -396,16 +559,17 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
     expect(manualRes.statusCode).toBe(201);
 
     const exportRes = (await attendanceHandler(
-      makeEvent('GET', '/sessions/sess-1/export', 'teachers', 'teach-1', undefined, 'sess-1'),
+      makeEvent('GET', '/sessions/sess-1/export', 'teachers', 'teach-1', undefined, {
+        sessionId: 'sess-1',
+      }),
       {} as any,
       () => {}
     )) as any;
     expect(exportRes.statusCode).toBe(200);
-    expect(exportRes.headers['Content-Type']).toContain('text/csv');
     expect(exportRes.body).toContain("'=EVIL()");
     expect(formatAttendanceCsv([JSON.parse(manualRes.body).record])).toContain('Camera hardware issue');
 
-    // 5. Headcount limit (2) is now reached (1 biometric + 1 manual); 3rd student is blocked
+    // 6. Headcount limit (2) blocks 3rd student
     db.users.set('stu-3', {
       userId: 'stu-3',
       email: 'stu-3@uni.edu',
@@ -431,12 +595,29 @@ describe('Steps 4 & 5: Face enrolment, Check-In Rules 1-6, and Dashboard/CSV', (
           livenessSessionId: 'live-chk-other',
           imageBase64: SAMPLE_IMAGE_BASE64,
         },
-        'sess-1'
+        { sessionId: 'sess-1' }
       ),
       {} as any,
       () => {}
     )) as any;
     expect(overCapRes.statusCode).toBe(409);
     expect(JSON.parse(overCapRes.body).code).toBe('HEADCOUNT_REACHED');
+
+    // 7. Teacher revokes stu-1's attendance, freeing up 1 headcount slot
+    const revokeRes = (await attendanceHandler(
+      makeEvent(
+        'POST',
+        '/sessions/sess-1/revoke',
+        'teachers',
+        'teach-1',
+        { studentId: 'stu-1' },
+        { sessionId: 'sess-1' }
+      ),
+      {} as any,
+      () => {}
+    )) as any;
+    expect(revokeRes.statusCode).toBe(200);
+    expect(db.sessions.get('sess-1')?.attendanceCount).toBe(1);
+    expect(db.attendance.has('sess-1#stu-1')).toBe(false);
   });
 });

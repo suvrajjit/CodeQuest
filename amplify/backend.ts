@@ -53,6 +53,12 @@ usersTable.addGlobalSecondaryIndex({
   partitionKey: { name: 'email', type: dynamodb.AttributeType.STRING },
   projectionType: dynamodb.ProjectionType.ALL,
 });
+usersTable.addGlobalSecondaryIndex({
+  indexName: 'ByEnrollmentApproval',
+  partitionKey: { name: 'enrollmentApprovalStatus', type: dynamodb.AttributeType.STRING },
+  sortKey: { name: 'updatedAt', type: dynamodb.AttributeType.STRING },
+  projectionType: dynamodb.ProjectionType.ALL,
+});
 
 const sessionsTable = new dynamodb.Table(dataStack, 'SessionsTable', {
   partitionKey: { name: 'sessionId', type: dynamodb.AttributeType.STRING },
@@ -278,6 +284,21 @@ httpApi.addRoutes({
   integration: faceIntegration,
 });
 httpApi.addRoutes({
+  path: '/students/me/request-approval',
+  methods: [apigwv2.HttpMethod.POST],
+  integration: faceIntegration,
+});
+httpApi.addRoutes({
+  path: '/students/pending-enrolments',
+  methods: [apigwv2.HttpMethod.GET],
+  integration: faceIntegration,
+});
+httpApi.addRoutes({
+  path: '/students/{studentId}/approval',
+  methods: [apigwv2.HttpMethod.POST],
+  integration: faceIntegration,
+});
+httpApi.addRoutes({
   path: '/students/me/liveness',
   methods: [apigwv2.HttpMethod.POST],
   integration: faceIntegration,
@@ -310,6 +331,11 @@ httpApi.addRoutes({
 });
 httpApi.addRoutes({
   path: '/sessions/{sessionId}/manual',
+  methods: [apigwv2.HttpMethod.POST],
+  integration: attendanceIntegration,
+});
+httpApi.addRoutes({
+  path: '/sessions/{sessionId}/revoke',
   methods: [apigwv2.HttpMethod.POST],
   integration: attendanceIntegration,
 });

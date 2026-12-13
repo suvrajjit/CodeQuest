@@ -4,6 +4,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEventV2, APIGatewayProxyHandlerV2 } from 'aws-lambda';
@@ -16,6 +17,7 @@ import {
   type RekognitionService,
 } from '../../shared/rekognition';
 import type {
+  EnrollmentApprovalStatus,
   LivenessChallengeType,
   LivenessSessionRecord,
   UserProfileRecord,
@@ -24,6 +26,7 @@ import type {
 export const CONSENT_VERSION = 'v1';
 export const DEFAULT_ENROL_LIVENESS_THRESHOLD = 80;
 export const LIVENESS_TTL_SECONDS = 600;
+export const REENROL_COOLDOWN_MS = 20 * 60 * 1000;
 
 export interface FaceStore {
   getUser(userId: string): Promise<UserProfileRecord | null>;
@@ -34,13 +37,29 @@ export interface FaceStore {
     consentGivenAt: string;
     consentVersion: string;
   }): Promise<UserProfileRecord>;
+  requestEnrollmentApproval(params: {
+    userId: string;
+    email: string;
+    name: string;
+    requestedAt: string;
+  }): Promise<UserProfileRecord>;
+  listPendingApprovals(): Promise<UserProfileRecord[]>;
+  setEnrollmentApproval(params: {
+    studentId: string;
+    decision: 'APPROVED' | 'REJECTED';
+    teacherId: string;
+    decidedAt: string;
+  }): Promise<UserProfileRecord | null>;
   saveFaceEnrollment(params: {
     userId: string;
     faceId: string;
     collectionId: string;
     enrolledAt: string;
+    firstEnrolledAt: string;
+    reEnrolledAt: string | null;
+    qrCooldownUntil: string | null;
   }): Promise<UserProfileRecord>;
-  clearFaceEnrollment(userId: string, updatedAt: string): Promise<void>;
+  clearFaceEnrollment(userId: string, updatedAt: string, firstEnrolledAt?: string): Promise<void>;
   createLivenessRecord(record: LivenessSessionRecord): Promise<void>;
   claimLivenessRecord(params: {
     livenessSessionId: string;
@@ -71,6 +90,10 @@ function defaultPickChallenge(purpose: 'ENROL' | 'CHECKIN'): LivenessChallengeTy
   return randomInt(0, 2) === 0 ? 'LOOK_STRAIGHT' : 'SMILE';
 }
 
+function isFirstTimeEnrollment(user: UserProfileRecord | null): boolean {
+  return !user?.firstEnrolledAt && !user?.faceId;
+}
+
 export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandlerV2 {
   const now = deps.now ?? (() => Date.now());
   const newSessionId = deps.newSessionId ?? (() => randomUUID());
@@ -80,10 +103,60 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
   return async (event: APIGatewayProxyEventV2) => {
     try {
       const auth = extractAuthContext(event);
-      requireRole(auth, 'student');
-
       const method = event.requestContext.http.method.toUpperCase();
       const rawPath = event.rawPath;
+
+      // Teacher-only enrollment approval endpoints
+      if (method === 'GET' && rawPath === '/students/pending-enrolments') {
+        requireRole(auth, 'teacher');
+        const pending = await deps.store.listPendingApprovals();
+        return jsonResponse(200, {
+          students: pending.map((u) => ({
+            userId: u.userId,
+            email: u.email,
+            name: u.name,
+            consentGivenAt: u.consentGivenAt ?? null,
+            enrollmentRequestedAt: u.enrollmentRequestedAt ?? u.updatedAt,
+            enrollmentApprovalStatus: u.enrollmentApprovalStatus ?? 'PENDING',
+          })),
+        });
+      }
+
+      const studentId = event.pathParameters?.studentId;
+      if (method === 'POST' && studentId && rawPath.endsWith('/approval')) {
+        requireRole(auth, 'teacher');
+        const parsed = parseJsonBody<{ decision?: 'APPROVED' | 'REJECTED' }>(event.body);
+        if (
+          !parsed.ok ||
+          (parsed.data.decision !== 'APPROVED' && parsed.data.decision !== 'REJECTED')
+        ) {
+          throw new HttpError(
+            400,
+            'VALIDATION_ERROR',
+            'decision must be APPROVED or REJECTED.'
+          );
+        }
+
+        const updated = await deps.store.setEnrollmentApproval({
+          studentId,
+          decision: parsed.data.decision,
+          teacherId: auth.userId,
+          decidedAt: new Date(now()).toISOString(),
+        });
+
+        if (!updated) {
+          throw new HttpError(404, 'STUDENT_NOT_FOUND', 'Student profile not found.');
+        }
+
+        return jsonResponse(200, {
+          userId: updated.userId,
+          enrollmentApprovalStatus: updated.enrollmentApprovalStatus,
+          enrollmentApprovedAt: updated.enrollmentApprovedAt ?? null,
+        });
+      }
+
+      // Student-only endpoints below
+      requireRole(auth, 'student');
 
       // POST /students/me/consent
       if (method === 'POST' && rawPath === '/students/me/consent') {
@@ -103,7 +176,38 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
         return jsonResponse(200, {
           consentGivenAt: profile.consentGivenAt,
           consentVersion: profile.consentVersion,
+          enrollmentApprovalStatus: profile.enrollmentApprovalStatus ?? 'NOT_REQUESTED',
           faceEnrolled: Boolean(profile.faceId),
+        });
+      }
+
+      // POST /students/me/request-approval
+      if (method === 'POST' && rawPath === '/students/me/request-approval') {
+        const user = await deps.store.getUser(auth.userId);
+        if (!user?.consentGivenAt) {
+          throw new HttpError(
+            403,
+            'CONSENT_REQUIRED',
+            'Please accept biometric privacy consent before requesting teacher approval.'
+          );
+        }
+        if (user.enrollmentApprovalStatus === 'APPROVED') {
+          return jsonResponse(200, {
+            enrollmentApprovalStatus: 'APPROVED',
+            enrollmentRequestedAt: user.enrollmentRequestedAt ?? null,
+          });
+        }
+
+        const updated = await deps.store.requestEnrollmentApproval({
+          userId: auth.userId,
+          email: auth.email,
+          name: auth.name,
+          requestedAt: new Date(now()).toISOString(),
+        });
+
+        return jsonResponse(200, {
+          enrollmentApprovalStatus: updated.enrollmentApprovalStatus,
+          enrollmentRequestedAt: updated.enrollmentRequestedAt ?? null,
         });
       }
 
@@ -128,6 +232,16 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
           );
         }
 
+        if (purpose === 'ENROL') {
+          if (isFirstTimeEnrollment(user) && user.enrollmentApprovalStatus !== 'APPROVED') {
+            throw new HttpError(
+              403,
+              'APPROVAL_REQUIRED',
+              'First-time face enrolment requires teacher approval.'
+            );
+          }
+        }
+
         if (purpose === 'CHECKIN') {
           if (!sessionId || typeof sessionId !== 'string') {
             throw new HttpError(400, 'VALIDATION_ERROR', 'sessionId is required for CHECKIN.');
@@ -141,6 +255,16 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
               400,
               'NOT_ENROLLED',
               'Please enrol your face once before checking in.'
+            );
+          }
+          if (user.qrCooldownUntil && now() < Date.parse(user.qrCooldownUntil)) {
+            const remainingSec = Math.ceil((Date.parse(user.qrCooldownUntil) - now()) / 1000);
+            const mins = Math.floor(remainingSec / 60);
+            const secs = remainingSec % 60;
+            throw new HttpError(
+              403,
+              'REENROL_COOLDOWN_ACTIVE',
+              `QR check-in is blocked for 20 minutes after face re-enrolment (${mins}m ${secs}s remaining).`
             );
           }
         }
@@ -185,6 +309,15 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
             403,
             'CONSENT_REQUIRED',
             'Biometric privacy consent is required before enrolment.'
+          );
+        }
+
+        const firstTime = isFirstTimeEnrollment(user);
+        if (firstTime && user.enrollmentApprovalStatus !== 'APPROVED') {
+          throw new HttpError(
+            403,
+            'APPROVAL_REQUIRED',
+            'First-time face enrolment requires teacher approval.'
           );
         }
 
@@ -247,17 +380,30 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
           );
         }
 
-        const enrolledAt = new Date(now()).toISOString();
+        const nowMs = now();
+        const enrolledAt = new Date(nowMs).toISOString();
+        const isReEnrollment = !firstTime;
+        const firstEnrolledAt = user.firstEnrolledAt || user.enrolledAt || enrolledAt;
+        const reEnrolledAt = isReEnrollment ? enrolledAt : null;
+        const qrCooldownUntil = isReEnrollment
+          ? new Date(nowMs + REENROL_COOLDOWN_MS).toISOString()
+          : null;
+
         await deps.store.saveFaceEnrollment({
           userId: auth.userId,
           faceId,
           collectionId: deps.collectionId,
           enrolledAt,
+          firstEnrolledAt,
+          reEnrolledAt,
+          qrCooldownUntil,
         });
 
         return jsonResponse(200, {
           faceEnrolled: true,
           enrolledAt,
+          isReEnrollment,
+          qrCooldownUntil,
           livenessConfidence: liveness.confidence,
         });
       }
@@ -268,7 +414,9 @@ export function createFaceHandler(deps: FaceHandlerDeps): APIGatewayProxyHandler
         if (user?.faceId) {
           await deps.rekognition.deleteFace(user.collectionId || deps.collectionId, user.faceId);
         }
-        await deps.store.clearFaceEnrollment(auth.userId, new Date(now()).toISOString());
+        // Preserve firstEnrolledAt if they had already enrolled so Delete + Enrol still triggers 20m cooldown.
+        const preservedFirst = user?.firstEnrolledAt || user?.enrolledAt || undefined;
+        await deps.store.clearFaceEnrollment(auth.userId, new Date(now()).toISOString(), preservedFirst);
         return jsonResponse(200, {
           faceEnrolled: false,
           deleted: true,
@@ -327,24 +475,108 @@ export const handler = createFaceHandler({
       );
       return res.Attributes as UserProfileRecord;
     },
-    async saveFaceEnrollment({ userId, faceId, collectionId, enrolledAt }) {
+    async requestEnrollmentApproval({ userId, email, name, requestedAt }) {
+      const status: EnrollmentApprovalStatus = 'PENDING';
       const res = await ddb.send(
         new UpdateCommand({
           TableName: USERS_TABLE,
           Key: { userId },
           UpdateExpression:
-            'SET faceId = :fid, collectionId = :cid, enrolledAt = :ea, updatedAt = :ea',
+            'SET email = :email, #name = :name, enrollmentApprovalStatus = :st, enrollmentRequestedAt = :ra, updatedAt = :ra',
+          ExpressionAttributeNames: { '#name': 'name' },
           ExpressionAttributeValues: {
-            ':fid': faceId,
-            ':cid': collectionId,
-            ':ea': enrolledAt,
+            ':email': email.toLowerCase(),
+            ':name': name,
+            ':st': status,
+            ':ra': requestedAt,
           },
           ReturnValues: 'ALL_NEW',
         })
       );
       return res.Attributes as UserProfileRecord;
     },
-    async clearFaceEnrollment(userId, updatedAt) {
+    async listPendingApprovals() {
+      const res = await ddb.send(
+        new QueryCommand({
+          TableName: USERS_TABLE,
+          IndexName: 'ByEnrollmentApproval',
+          KeyConditionExpression: 'enrollmentApprovalStatus = :st',
+          ExpressionAttributeValues: { ':st': 'PENDING' },
+          ScanIndexForward: false,
+          Limit: 50,
+        })
+      );
+      return (res.Items as UserProfileRecord[] | undefined) ?? [];
+    },
+    async setEnrollmentApproval({ studentId, decision, teacherId, decidedAt }) {
+      try {
+        const res = await ddb.send(
+          new UpdateCommand({
+            TableName: USERS_TABLE,
+            Key: { userId: studentId },
+            UpdateExpression:
+              'SET enrollmentApprovalStatus = :dec, enrollmentApprovedBy = :tid, enrollmentApprovedAt = :da, updatedAt = :da',
+            ConditionExpression: 'attribute_exists(userId)',
+            ExpressionAttributeValues: {
+              ':dec': decision,
+              ':tid': teacherId,
+              ':da': decidedAt,
+            },
+            ReturnValues: 'ALL_NEW',
+          })
+        );
+        return (res.Attributes as UserProfileRecord | undefined) ?? null;
+      } catch (error) {
+        if ((error as { name?: string }).name === 'ConditionalCheckFailedException') {
+          return null;
+        }
+        throw error;
+      }
+    },
+    async saveFaceEnrollment({
+      userId,
+      faceId,
+      collectionId,
+      enrolledAt,
+      firstEnrolledAt,
+      reEnrolledAt,
+      qrCooldownUntil,
+    }) {
+      const res = await ddb.send(
+        new UpdateCommand({
+          TableName: USERS_TABLE,
+          Key: { userId },
+          UpdateExpression:
+            'SET faceId = :fid, collectionId = :cid, enrolledAt = :ea, firstEnrolledAt = :fea, reEnrolledAt = :rea, qrCooldownUntil = :qcu, updatedAt = :ea',
+          ExpressionAttributeValues: {
+            ':fid': faceId,
+            ':cid': collectionId,
+            ':ea': enrolledAt,
+            ':fea': firstEnrolledAt,
+            ':rea': reEnrolledAt,
+            ':qcu': qrCooldownUntil,
+          },
+          ReturnValues: 'ALL_NEW',
+        })
+      );
+      return res.Attributes as UserProfileRecord;
+    },
+    async clearFaceEnrollment(userId, updatedAt, firstEnrolledAt) {
+      if (firstEnrolledAt) {
+        await ddb.send(
+          new UpdateCommand({
+            TableName: USERS_TABLE,
+            Key: { userId },
+            UpdateExpression:
+              'REMOVE faceId, collectionId, enrolledAt SET firstEnrolledAt = :fea, updatedAt = :ua',
+            ExpressionAttributeValues: {
+              ':fea': firstEnrolledAt,
+              ':ua': updatedAt,
+            },
+          })
+        );
+        return;
+      }
       await ddb.send(
         new UpdateCommand({
           TableName: USERS_TABLE,

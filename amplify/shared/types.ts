@@ -4,12 +4,21 @@ export type SessionStatus = 'ACTIVE' | 'ENDED';
 
 export type CheckInType = 'BIOMETRIC' | 'MANUAL';
 
+export type EnrollmentApprovalStatus = 'NOT_REQUESTED' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
 export interface UserProfileRecord {
   userId: string;
   email: string;
   name: string;
   consentGivenAt?: string;
   consentVersion?: string;
+  enrollmentApprovalStatus?: EnrollmentApprovalStatus;
+  enrollmentRequestedAt?: string | null;
+  enrollmentApprovedBy?: string | null;
+  enrollmentApprovedAt?: string | null;
+  firstEnrolledAt?: string | null;
+  reEnrolledAt?: string | null;
+  qrCooldownUntil?: string | null;
   faceId?: string | null;
   collectionId?: string | null;
   enrolledAt?: string | null;
@@ -91,6 +100,7 @@ export type CheckInRuleName =
   | 'QR_VALID'
   | 'LOCATION_WITHIN_RADIUS'
   | 'HEADCOUNT_AVAILABLE'
+  | 'NO_REENROL_COOLDOWN'
   | 'LIVENESS_PASSED'
   | 'FACE_MATCHED'
   | 'UNIQUE_CHECKIN';

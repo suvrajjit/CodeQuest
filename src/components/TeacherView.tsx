@@ -1,19 +1,29 @@
 import {
   AlertTriangle,
+  Check,
   Copy,
   Download,
   MapPin,
   Play,
   QrCode,
   RefreshCw,
+  ShieldCheck,
   StopCircle,
+  Trash2,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../api/client';
-import type { AttendanceRecord, IssuedQrToken, MeResponse, PublicSessionView } from '../types';
+import type {
+  AttendanceRecord,
+  IssuedQrToken,
+  MeResponse,
+  PendingEnrollmentStudent,
+  PublicSessionView,
+} from '../types';
 
 interface TeacherViewProps {
   me: MeResponse;
@@ -25,6 +35,7 @@ export function TeacherView({ me }: TeacherViewProps) {
   const [qr, setQr] = useState<IssuedQrToken | null>(null);
   const [countdown, setCountdown] = useState<number>(15);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [pendingEnrolments, setPendingEnrolments] = useState<PendingEnrollmentStudent[]>([]);
 
   const [title, setTitle] = useState('');
   const [centerLat, setCenterLat] = useState<string>('');
@@ -66,6 +77,33 @@ export function TeacherView({ me }: TeacherViewProps) {
       console.error(err);
     }
   }, []);
+
+  const loadPendingEnrolments = useCallback(async () => {
+    try {
+      const res = await apiClient.listPendingEnrollments();
+      setPendingEnrolments(res.students);
+    } catch (err) {
+      console.error(err);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    apiClient
+      .listPendingEnrollments()
+      .then((res) => {
+        if (active) setPendingEnrolments(res.students);
+      })
+      .catch((err) => console.error(err));
+
+    const timer = window.setInterval(() => {
+      void loadPendingEnrolments();
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [loadPendingEnrolments]);
 
   useEffect(() => {
     let active = true;
@@ -308,10 +346,105 @@ export function TeacherView({ me }: TeacherViewProps) {
     setStatusMsg('Copied QR payload JSON to clipboard for testing.');
   }
 
+  async function handleApprovalDecision(studentId: string, decision: 'APPROVED' | 'REJECTED') {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await apiClient.decideEnrollmentApproval(studentId, decision);
+      setPendingEnrolments((prev) => prev.filter((s) => s.userId !== studentId));
+      setStatusMsg(
+        decision === 'APPROVED'
+          ? 'Approved student for first-time face enrolment.'
+          : 'Rejected student enrolment request.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update approval.');
+    }
+  }
+
+  async function handleRevokeAttendance(rec: AttendanceRecord) {
+    if (!selectedSession) return;
+    if (!window.confirm(`Revoke attendance for ${rec.studentName} (${rec.studentEmail})?`)) {
+      return;
+    }
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await apiClient.revokeAttendance(selectedSession.sessionId, rec.studentId);
+      setAttendance((prev) => prev.filter((a) => a.studentId !== rec.studentId));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.sessionId === selectedSession.sessionId
+            ? { ...s, attendanceCount: Math.max(0, s.attendanceCount - 1) }
+            : s
+        )
+      );
+      setStatusMsg(`Revoked attendance for ${rec.studentEmail}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to revoke attendance.');
+    }
+  }
+
   return (
     <div className="stack-lg">
       {errorMsg && <div className="banner banner-error">{errorMsg}</div>}
       {statusMsg && <div className="banner banner-success">{statusMsg}</div>}
+
+      {/* 0. Pending First-Time Enrolment Approvals */}
+      <section className="card">
+        <div className="card-header">
+          <div className="card-title">
+            <ShieldCheck size={20} />
+            <h2>First-Time Enrolment Approvals ({pendingEnrolments.length})</h2>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => void loadPendingEnrolments()}
+          >
+            <RefreshCw size={15} />
+            Refresh
+          </button>
+        </div>
+
+        {pendingEnrolments.length === 0 ? (
+          <p className="muted small">
+            No pending first-time face enrolment requests. New students must be approved before
+            enrolling.
+          </p>
+        ) : (
+          <div className="stack-sm">
+            {pendingEnrolments.map((stu) => (
+              <div key={stu.userId} className="meta-box row-wrap" style={{ justifyContent: 'space-between' }}>
+                <div>
+                  <strong>{stu.name}</strong> <span className="muted small">({stu.email})</span>
+                  <div className="muted small">
+                    Requested {new Date(stu.enrollmentRequestedAt).toLocaleTimeString()}
+                  </div>
+                </div>
+                <div className="row-gap">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void handleApprovalDecision(stu.userId, 'APPROVED')}
+                  >
+                    <Check size={14} />
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleApprovalDecision(stu.userId, 'REJECTED')}
+                  >
+                    <X size={14} />
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* 1. Start Session */}
       <section className="card">
@@ -622,6 +755,7 @@ export function TeacherView({ me }: TeacherViewProps) {
                     <th>Type</th>
                     <th>Time</th>
                     <th>Verification</th>
+                    <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -647,6 +781,16 @@ export function TeacherView({ me }: TeacherViewProps) {
                                 ? 'Demo Mode'
                                 : `${rec.distanceMeters ?? '-'}m (±${rec.gpsAccuracyMeters ?? '-'}m)`
                             } • Live ${rec.livenessConfidence ?? '-'}% • Match ${rec.faceSimilarity ?? '-'}%`}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          onClick={() => void handleRevokeAttendance(rec)}
+                        >
+                          <Trash2 size={14} />
+                          Revoke
+                        </button>
                       </td>
                     </tr>
                   ))}

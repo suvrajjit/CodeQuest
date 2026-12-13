@@ -31,6 +31,11 @@ export function createMeHandler(deps: MeHandlerDeps): APIGatewayProxyHandlerV2 {
         role: auth.role,
         consentGivenAt: profile?.consentGivenAt ?? null,
         consentVersion: profile?.consentVersion ?? null,
+        enrollmentApprovalStatus: profile?.enrollmentApprovalStatus ?? 'NOT_REQUESTED',
+        enrollmentRequestedAt: profile?.enrollmentRequestedAt ?? null,
+        enrollmentApprovedAt: profile?.enrollmentApprovedAt ?? null,
+        hasCompletedInitialEnrollment: Boolean(profile?.firstEnrolledAt || profile?.faceId),
+        qrCooldownUntil: profile?.qrCooldownUntil ?? null,
         faceEnrolled: Boolean(profile?.faceId),
         enrolledAt: profile?.enrolledAt ?? null,
       });
