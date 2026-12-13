@@ -10,6 +10,16 @@ interface LivenessCheckPanelProps {
   onError: (message: string) => void;
 }
 
+const CAMERA_CONSTRAINTS: MediaStreamConstraints[] = [
+  { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+  { video: { facingMode: 'user' }, audio: false },
+  { video: true, audio: false },
+];
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export function LivenessCheckPanel({
   livenessSessionId,
   challengePrompt,
@@ -26,16 +36,29 @@ export function LivenessCheckPanel({
   useEffect(() => {
     let active = true;
 
+    async function acquireCameraWithFallback(): Promise<MediaStream> {
+      let lastError: unknown = null;
+      // Wait briefly so any prior QR scanner stream finishes releasing the camera device.
+      await delay(250);
+      for (const constraints of CAMERA_CONSTRAINTS) {
+        if (!active) break;
+        try {
+          return await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+          lastError = err;
+          await delay(250);
+        }
+      }
+      throw lastError ?? new Error('Unable to start camera.');
+    }
+
     async function startCamera() {
       if (!navigator.mediaDevices?.getUserMedia) {
         onError('Camera access (getUserMedia) is not supported in this browser.');
         return;
       }
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-          audio: false,
-        });
+        const stream = await acquireCameraWithFallback();
         if (!active) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -47,11 +70,11 @@ export function LivenessCheckPanel({
         }
         setCameraReady(true);
       } catch (err) {
-        onError(
-          err instanceof Error
-            ? `Camera permission error: ${err.message}`
-            : 'Unable to open front camera.'
-        );
+        const rawMsg = err instanceof Error ? err.message : 'Unable to open camera.';
+        const hint = rawMsg.toLowerCase().includes('video source')
+          ? ' Close any other tab or app using your webcam (e.g. QR scanner or another browser window) and retry.'
+          : '';
+        onError(`Camera error: ${rawMsg}.${hint}`);
       }
     }
 

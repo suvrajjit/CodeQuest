@@ -359,6 +359,7 @@ export function StudentView({ me, onRefreshMe }: StudentViewProps) {
           <div>
             <h3 className="step-heading">Step 1: Scan Session QR</h3>
             <QrScannerPanel
+              disabled={Boolean(activeLiveness)}
               onScanned={(sid, tok) => {
                 setSelectedSessionId(sid);
                 setQrToken(tok);

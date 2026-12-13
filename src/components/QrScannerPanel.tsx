@@ -5,14 +5,24 @@ import { parseQrPayload } from '../utils/qrParse';
 
 interface QrScannerPanelProps {
   onScanned: (sessionId: string, token: string) => void;
+  disabled?: boolean;
 }
 
-export function QrScannerPanel({ onScanned }: QrScannerPanelProps) {
+export function QrScannerPanel({ onScanned, disabled }: QrScannerPanelProps) {
   const regionId = useId().replace(/:/g, '_');
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const [scanning, setScanning] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [manualInput, setManualInput] = useState('');
+
+  useEffect(() => {
+    if (disabled && scannerRef.current) {
+      const instance = scannerRef.current;
+      scannerRef.current = null;
+      setScanning(false);
+      instance.stop().then(() => instance.clear()).catch(() => {});
+    }
+  }, [disabled]);
 
   useEffect(() => {
     return () => {
